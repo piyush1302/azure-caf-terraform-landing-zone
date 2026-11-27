@@ -1,0 +1,10 @@
+org_name             = "Enterprise-Cloud"
+tenant_root_group_id = "/providers/Microsoft.Management/managementGroups/00000000-0000-0000-0000-000000000000"
+prefix               = "ent-prod"
+location             = "centralindia"
+
+tags = {
+  Environment = "Production"
+  ManagedBy   = "Terraform-CAF"
+  CostCenter  = "Platform-Core"
+}

@@ -1,0 +1,90 @@
+trigger:
+  branches:
+    include:
+      - main
+
+schedules:
+  - cron: "0 2 * * *"
+    displayName: Nightly Terraform Drift Detection
+    branches:
+      include:
+        - main
+    always: true
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  TF_WORKING_DIR: environments/prod
+  AZURE_SERVICE_CONNECTION: az-caf-prod-mi
+
+stages:
+  - stage: Validate_And_Security
+    displayName: Validate, Lint & DevSecOps Scan
+    jobs:
+      - job: StaticAnalysis
+        steps:
+          - script: |
+              terraform fmt -check -recursive
+              tflint --recursive
+            displayName: Terraform Format & TFLint
+          - script: |
+              gitleaks detect --source . --no-git
+              checkov -d . --framework terraform
+              trivy config .
+            displayName: Secret & IaC Security Scan (GitLeaks, Checkov, Trivy)
+          - script: |
+              infracost breakdown --path $(TF_WORKING_DIR)
+            displayName: FinOps Cost Estimation (Infracost)
+
+  - stage: Plan_And_Drift
+    displayName: Terraform Plan & Drift Check
+    dependsOn: Validate_And_Security
+    jobs:
+      - job: Plan
+        steps:
+          - task: AzureCLI@2
+            displayName: Terraform Init & Plan
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                cd $(TF_WORKING_DIR)
+                terraform init -backend-config="use_azuread_auth=true"
+                set +e
+                terraform plan -detailed-exitcode -out=tfplan
+                EXIT_CODE=$?
+                set -e
+                if [ "$EXIT_CODE" -eq 2 ] && [ "$(Build.Reason)" = "Schedule" ]; then
+                  echo "##vso[task.logissue type=warning]Infrastructure drift detected during nightly scan!"
+                fi
+                if [ "$EXIT_CODE" -eq 1 ]; then
+                  exit 1
+                fi
+          - publish: $(TF_WORKING_DIR)/tfplan
+            artifact: tfplan
+
+  - stage: Apply_Production
+    displayName: Production Apply (Peer Approval Gate)
+    dependsOn: Plan_And_Drift
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'Schedule'))
+    jobs:
+      - deployment: ApplyProd
+        environment: caf-production-gate
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - download: current
+                  artifact: tfplan
+                - task: AzureCLI@2
+                  displayName: Terraform Apply (Blob Locked State)
+                  inputs:
+                    azureSubscription: $(AZURE_SERVICE_CONNECTION)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      cd $(TF_WORKING_DIR)
+                      terraform init -backend-config="use_azuread_auth=true"
+                      terraform apply -auto-approve $(Pipeline.Workspace)/tfplan/tfplan
